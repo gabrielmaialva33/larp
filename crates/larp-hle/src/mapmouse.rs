@@ -185,8 +185,13 @@ static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
 
 /// The image, once the map hooks are in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
-/// The map handler's cursor x (handler + 0x140), from its last `set_cursor_norm`.
+/// Where `set_cursor_norm` keeps the cursor's x in the map handler.
+const MAP_CURSOR_X: u64 = 0x140;
+/// The map handler's cursor x, from its last `set_cursor_norm`; 0 once the
+/// handler is unbound or destroyed.
 static MAP_CURSOR_AT: AtomicU64 = AtomicU64::new(0);
+/// The map handler's vtable in the mapped image, once the reticle hook is in.
+static MAP_HANDLER_VTABLE: AtomicU64 = AtomicU64::new(0);
 /// The cursor in the canvas, handed to the UI's binding instead (x, y).
 static MAP_CURSOR_CANVAS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static LOGGED_CANVAS_CURSOR: AtomicBool = AtomicBool::new(false);
@@ -251,6 +256,22 @@ unsafe extern "C" fn map_set_cursor_x_before(regs: *mut Regs) {
     }
 }
 
+/// The axis (x 0, y 1) if `source` is the cursor of a live map handler: the
+/// address `set_cursor_norm` last stored to (`at`), still inside an object
+/// with the map handler's vtable (`vtable_of` reads it). A remembered address
+/// alone could by then hold another UI float.
+fn cursor_axis(source: u64, at: u64, map_vtable: u64, vtable_of: impl FnOnce(u64) -> u64) -> Option<usize> {
+    if at < MAP_CURSOR_X || (source != at && source != at + 4) || vtable_of(at - MAP_CURSOR_X) != map_vtable {
+        return None;
+    }
+    Some(usize::from(source != at))
+}
+
+/// Drops the remembered cursor if it is `handler`'s.
+fn forget_cursor_of(handler: u64) {
+    let _ = MAP_CURSOR_AT.compare_exchange(handler + MAP_CURSOR_X, 0, Ordering::Relaxed, Ordering::Relaxed);
+}
+
 unsafe extern "C" fn ui_bind_float_before(regs: *mut Regs) {
     // The thunk restores the registers from `regs`, so the binding reads
     // the source this leaves in `rcx`; the handler's cursor stays as it is
@@ -258,14 +279,18 @@ unsafe extern "C" fn ui_bind_float_before(regs: *mut Regs) {
     let regs = unsafe { &mut *regs };
     let at = MAP_CURSOR_AT.load(Ordering::Relaxed);
     let source = regs.rcx;
-    if at == 0 || regs.r8 & 0xff != UI_BIND_TYPE_FLOAT || (source != at && source != at + 4) {
+    if regs.r8 & 0xff != UI_BIND_TYPE_FLOAT {
         return;
     }
+    let map_vtable = MAP_HANDLER_VTABLE.load(Ordering::Relaxed);
+    // SAFETY: called only for a source at the remembered cursor, which the
+    // binding is about to read; the handler starts 0x140 before it.
+    let vtable_of = |handler: u64| unsafe { (handler as *const u64).read_unaligned() };
+    let Some(axis) = cursor_axis(source, at, map_vtable, vtable_of) else { return };
     let Some(stage) = larp_gpu::hud_layout::active_virtual_size() else { return };
     if stage.0 < 16 || stage.1 < 16 {
         return;
     }
-    let axis = usize::from(source != at);
     let value = unsafe { (source as *const f32).read() };
     let canvas = map_stage_to_canvas([value; 2], stage)[axis];
     if !canvas.is_finite() || (canvas - value).abs() < 0.01 {
@@ -282,24 +307,31 @@ unsafe extern "C" fn ui_bind_float_before(regs: *mut Regs) {
 ///
 /// # Safety
 /// As [`install`].
-unsafe fn install_virtual_hud_reticle(base: usize) {
+unsafe fn install_virtual_hud_reticle(base: usize) -> bool {
     if !larp_gpu::hud_layout::virtual_hud() || larp_core::NATIVE_OUTPUT.get().is_none() {
-        return;
+        return false;
     }
     if !bytes_match(base, MAP_SET_CURSOR_NORM, &MAP_SET_CURSOR_NORM_TO_X)
         || !bytes_match(base, UI_BIND_FLOAT, &UI_BIND_FLOAT_TO_READ)
     {
         tracing::warn!("virtual HUD: not build 1.0.2.1's map cursor: map reticle hook not placed");
-        return;
+        return false;
     }
+    MAP_HANDLER_VTABLE.store((base + MAP_INPUT_HANDLER_VTABLE) as u64, Ordering::Relaxed);
     // SAFETY: the caller's promise; `redirect_call` checks each call's target.
     let placed = unsafe {
         callhook::redirect_call(base + MAP_SET_CURSOR_X_SITE, base + MAP_SET_CURSOR_FLOAT, map_set_cursor_x_before)
             .and_then(|()| callhook::redirect_call(base + UI_BIND_FLOAT_SITE, base + UI_BIND_FLOAT, ui_bind_float_before))
     };
     match placed {
-        Ok(()) => tracing::info!("virtual HUD: map reticle hook installed"),
-        Err(e) => tracing::warn!(error = %e, "virtual HUD: map reticle hook not placed"),
+        Ok(()) => {
+            tracing::info!("virtual HUD: map reticle hook installed");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "virtual HUD: map reticle hook not placed");
+            false
+        }
     }
 }
 
@@ -464,6 +496,7 @@ fn forget_map() {
     LIVE_MAP_CAM.store(0, Ordering::Release);
     LAST_MAP_UPDATE_US.store(0, Ordering::Release);
     CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    MAP_CURSOR_AT.store(0, Ordering::Relaxed);
 }
 
 unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
@@ -514,8 +547,11 @@ unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
 unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers.
     let handler = unsafe { (*regs).rcx as usize };
-    if handler != 0 && LIVE_MAP_HANDLER.load(Ordering::Acquire) == handler {
-        forget_map();
+    if handler != 0 {
+        forget_cursor_of(handler as u64);
+        if LIVE_MAP_HANDLER.load(Ordering::Acquire) == handler {
+            forget_map();
+        }
     }
 }
 
@@ -1200,8 +1236,16 @@ pub(crate) fn pad() -> MapPad {
 /// gets no hook.
 pub unsafe fn install(base: usize) {
     // SAFETY: the caller's promise.
-    unsafe { install_virtual_hud_reticle(base) };
+    let reticle = unsafe { install_virtual_hud_reticle(base) };
     if !*HOOKS_ON {
+        // The reticle works without the mouse, and still has to hear that
+        // its handler is gone.
+        if reticle && bytes_match(base, MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE) {
+            // SAFETY: the caller's promise; `hook_entry` checks the prologue.
+            if let Err(e) = unsafe { callhook::hook_entry(base + MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE, map_unbind_or_dtor_entered) } {
+                tracing::warn!(error = %e, "virtual HUD: map destructor hook not placed");
+            }
+        }
         return;
     }
     if !bytes_match(base, MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE)
@@ -1355,6 +1399,24 @@ mod tests {
             (ui[0] + in_stage[0] / stage.0 as f32 * ui[2]) * output.0 as f32,
             (ui[1] + in_stage[1] / stage.1 as f32 * ui[3]) * output.1 as f32,
         ]
+    }
+
+    #[test]
+    fn only_a_live_map_handlers_cursor_is_moved() {
+        let (at, map) = (0x2_0000_0140, 0x1_4000_1000);
+        let live = |handler| if handler == at - MAP_CURSOR_X { map } else { 0 };
+        assert_eq!(cursor_axis(at, at, map, live), Some(0));
+        assert_eq!(cursor_axis(at + 4, at, map, live), Some(1));
+        assert_eq!(cursor_axis(at + 8, at, map, live), None);
+        // The memory holds something else now.
+        assert_eq!(cursor_axis(at, at, map, |_| 0x1_4000_2000), None);
+        // Forgotten: nothing matches, and nothing is read.
+        assert_eq!(cursor_axis(4, 0, map, |_| panic!("read")), None);
+        MAP_CURSOR_AT.store(at, Ordering::Relaxed);
+        forget_cursor_of(at);
+        assert_eq!(MAP_CURSOR_AT.load(Ordering::Relaxed), at, "another handler");
+        forget_cursor_of(at - MAP_CURSOR_X);
+        assert_eq!(MAP_CURSOR_AT.load(Ordering::Relaxed), 0);
     }
 
     #[test]
