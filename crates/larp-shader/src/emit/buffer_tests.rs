@@ -330,6 +330,81 @@ mod gpu {
         shader
     }
 
+    /// Predicates of the compare instructions in a translated program's
+    /// function blocks, read without a device.
+    fn dxil_predicates(dxil: &[u8]) -> Vec<u64> {
+        let start = dxil.windows(4).position(|w| w == b"BC\xc0\xde").expect("BC magic");
+        let bc = &dxil[start + 4..];
+        struct Bits<'a> {
+            data: &'a [u8],
+            pos: usize,
+        }
+        impl Bits<'_> {
+            fn read(&mut self, n: usize) -> u64 {
+                let mut v = 0u64;
+                for i in 0..n {
+                    let byte = self.data[self.pos / 8];
+                    v |= u64::from((byte >> (self.pos % 8)) & 1) << i;
+                    self.pos += 1;
+                }
+                v
+            }
+            fn vbr(&mut self, width: usize) -> u64 {
+                let mask = (1u64 << (width - 1)) - 1;
+                let mut value = 0u64;
+                let mut shift = 0;
+                loop {
+                    let chunk = self.read(width);
+                    value |= (chunk & mask) << shift;
+                    if chunk >> (width - 1) == 0 {
+                        return value;
+                    }
+                    shift += width - 1;
+                }
+            }
+            fn align32(&mut self) {
+                let rem = self.pos % 32;
+                if rem != 0 {
+                    self.pos += 32 - rem;
+                }
+            }
+        }
+        let mut b = Bits { data: bc, pos: 0 };
+        let mut stack = Vec::new();
+        let mut predicates = Vec::new();
+        while b.pos + 2 <= bc.len() * 8 {
+            let width = stack.last().map_or(2, |s: &(u64, usize)| s.1);
+            match b.read(width) {
+                0 => {
+                    b.align32();
+                    if stack.pop().is_none() {
+                        break;
+                    }
+                }
+                1 => {
+                    let id = b.vbr(8);
+                    let new_width = b.vbr(4) as usize;
+                    b.align32();
+                    let _len_words = b.read(32);
+                    stack.push((id, new_width));
+                }
+                3 => {
+                    let code = b.vbr(6);
+                    let n = b.vbr(6) as usize;
+                    let mut ops = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        ops.push(b.vbr(6));
+                    }
+                    if stack.last().map(|s| s.0) == Some(12) && code == 28 {
+                        predicates.push(ops[2]);
+                    }
+                }
+                _ => break,
+            }
+        }
+        predicates
+    }
+
     /// Stores `v1` to the buffer, then reads it back into `v0` with the
     /// tbuffer load `op` in buffer format `format`.
     fn tbuffer_load_of_v1(op: u8, format: u8) -> HostShader {
@@ -743,6 +818,67 @@ mod gpu {
                 assert_eq!(got, a, "{backend}: {bits}-bit code {a} comes back as {got}");
             });
         }
+    }
+
+    /// RPI compares the exact fraction left by floor, rather than adding
+    /// 0.5 with an f32 instruction first. No device is needed for this check.
+    #[test]
+    fn rpi_lowering_compares_the_exact_fraction() {
+        let shader = build_valu_cs(&[vop1(0x00C, 0, vgpr(1))]);
+        assert!(dxil_predicates(&shader.dxil).contains(&3), "no ordered fraction comparison");
+    }
+
+    /// FLR and RPI test the original operand's sign for their NaN result.
+    #[test]
+    fn flr_rpi_lowering_reads_the_original_sign_for_nan() {
+        for op in [0x00C, 0x00D] {
+            let shader = build_valu_cs(&[vop1(op, 0, vgpr(1))]);
+            assert!(dxil_predicates(&shader.dxil).contains(&40), "op {op:#x} has no sign comparison");
+        }
+    }
+
+    /// RPI rounds the exact `x + 0.5`, without first rounding that sum to f32.
+    #[test]
+    fn rpi_conversion_rounds_the_exact_sum() {
+        let shader = build_valu_cs(&[vop1(0x00C, 0, vgpr(1))]);
+        let inputs = [0x3EFF_FFFF, 0x4B00_0001, 0x4B7F_FFFF, 0xBF00_0000, 0xBFC0_0000, 0x4020_0000];
+        let cases = inputs.map(|a| [a, 0, 0, 0]);
+        run_cases(&shader, &cases, |backend, [a, ..], got| {
+            let want = match a {
+                0x3EFF_FFFF | 0xBF00_0000 => 0,
+                0x4B00_0001 => 0x0080_0001,
+                0x4B7F_FFFF => 0x00FF_FFFF,
+                0xBFC0_0000 => 0xFFFF_FFFF,
+                0x4020_0000 => 3,
+                _ => unreachable!(),
+            };
+            assert_eq!(got, want, "{backend}: rpi of {a:#010x} = {got:#010x}, want {want:#010x}");
+        });
+    }
+
+    /// FLR and RPI saturate NaNs and out-of-range inputs by their sign;
+    /// plain signed CVT keeps its different NaN-to-zero behaviour.
+    #[test]
+    fn flr_rpi_conversions_saturate_nan_by_sign() {
+        let cases = [
+            [0x7FC0_0000, 0, 0, 0],
+            [0xFFC0_0000, 0, 0, 0],
+            [0x7F80_0000, 0, 0, 0],
+            [0xFF80_0000, 0, 0, 0],
+            [0x4F00_0000, 0, 0, 0],
+            [0xCF00_0001, 0, 0, 0],
+        ];
+        for op in [0x00C, 0x00D] {
+            let shader = build_valu_cs(&[vop1(op, 0, vgpr(1))]);
+            run_cases(&shader, &cases, |backend, [a, ..], got| {
+                let want = if a >> 31 == 0 { 0x7FFF_FFFF } else { 0x8000_0000 };
+                assert_eq!(got, want, "{backend}: op {op:#x} of {a:#010x} = {got:#010x}, want {want:#010x}");
+            });
+        }
+        let shader = build_valu_cs(&[vop1(0x008, 0, vgpr(1))]);
+        run_cases(&shader, &cases[..2], |backend, [a, ..], got| {
+            assert_eq!(got, 0, "{backend}: plain cvt of {a:#010x} = {got:#010x}, want 0");
+        });
     }
 
     /// d16 data through a typed view the program picks from the view heap,

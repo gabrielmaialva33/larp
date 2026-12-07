@@ -10605,22 +10605,39 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
-                let mut a = f(self, 0)?;
-                if name == "v_cvt_rpi_i32_f32" {
-                    let h = self.s.m.f32(0.5f32.to_bits());
-                    a = self.s.m.bin(c, Bin::Add, a, h);
-                }
-                if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
+                let source = f(self, 0)?;
+                let mut a = source;
+                if name == "v_cvt_flr_i32_f32" {
                     a = self.unary(27, a);
+                } else if name == "v_cvt_rpi_i32_f32" {
+                    // The +0.5 is exact, not an f32 add: floor and the
+                    // fraction left by it are exact, so no tie is rounded twice.
+                    let floor = self.unary(27, a);
+                    let rest = self.s.m.bin(c, Bin::Sub, a, floor);
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    let up = self.s.m.cmp(c, pred::OGE, rest, half);
+                    let one = self.s.m.f32(1.0f32.to_bits());
+                    let next = self.s.m.bin(c, Bin::Add, floor, one);
+                    a = self.s.m.select(c, up, next, floor);
                 }
-                // D3D's conversions saturate and give 0 for NaN, as the
-                // hardware does (checked on the RX 6700 XT and WARP).
+                // D3D's conversions saturate out-of-range values and give 0
+                // for NaN. FLR/RPI instead saturate a NaN by the source's sign.
                 let op = if name == "v_cvt_u32_f32" {
                     Cast::FpToUi
                 } else {
                     Cast::FpToSi
                 };
-                let r = self.s.m.cast(c, op, a, self.s.t.i32);
+                let mut r = self.s.m.cast(c, op, a, self.s.t.i32);
+                if matches!(name, "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32") {
+                    let nan = self.is_nan_f32(source);
+                    let bits = self.as_int(source);
+                    let zero = self.s.m.i32(0);
+                    let negative = self.s.m.cmp(c, pred::SLT, bits, zero);
+                    let min = self.s.m.i32(0x8000_0000);
+                    let max = self.s.m.i32(0x7FFF_FFFF);
+                    let sat = self.s.m.select(c, negative, min, max);
+                    r = self.s.m.select(c, nan, sat, r);
+                }
                 int(self, r)
             }
             "v_permlane16_b32" | "v_permlanex16_b32" => {
