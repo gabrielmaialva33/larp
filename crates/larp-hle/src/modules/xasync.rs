@@ -1,6 +1,11 @@
 //! XTaskQueue and XAsync: the runtime's callback queues and async-call
 //! blocks, served as the task-queue provider's object from `QueryApiImpl`.
 //!
+//! Termination refuses new submissions but does not abandon earlier work:
+//! queued, delayed, and running callbacks finish with cancellation, then the
+//! termination callback is delivered on the completion side. Waiting covers
+//! that work except the caller's own running callback, which cannot wait for itself.
+//!
 //! As documented for the public API: a queue has a work port and a
 //! completion port, each dispatched manually (the title calls dispatch),
 //! on a thread pool, serialised on one thread, or immediately on the
@@ -10,11 +15,12 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
 
@@ -65,10 +71,17 @@ impl Mode {
 }
 
 /// A title callback and its context (addresses, so tasks can cross threads).
-#[derive(Clone, Copy)]
+/// Its owner is the queue whose outstanding-work count it decrements after running.
 struct Task {
     context: usize,
     callback: usize,
+    owner: Option<Arc<Queue>>,
+    termination: bool,
+}
+
+thread_local! {
+    /// The queue whose callback this thread is running, for self-wait exclusion.
+    static CALLBACK_QUEUE: Cell<usize> = const { Cell::new(0) };
 }
 
 impl Task {
@@ -76,13 +89,45 @@ impl Task {
         Task {
             context: context as usize,
             callback: callback as usize,
+            owner: None,
+            termination: false,
+        }
+    }
+
+    fn termination(context: *mut c_void, callback: TerminatedCallback, owner: &Arc<Queue>) -> Task {
+        Task {
+            context: context as usize,
+            callback: callback as usize,
+            owner: Some(owner.clone()),
+            termination: true,
         }
     }
 
     fn run(self, canceled: bool) {
+        if self.termination {
+            // SAFETY: built from a `TerminatedCallback` in `termination`.
+            let callback: TerminatedCallback = unsafe { std::mem::transmute(self.callback) };
+            callback(self.context as *mut c_void);
+            if let Some(owner) = self.owner {
+                owner.callback_done();
+            }
+            return;
+        }
         // SAFETY: built from a `Callback` in `new`.
         let callback: Callback = unsafe { std::mem::transmute(self.callback) };
+        let previous = self.owner.as_ref().map_or(0, |owner| {
+            CALLBACK_QUEUE.with(|current| current.replace(Arc::as_ptr(owner) as usize))
+        });
+        let canceled = canceled || self.owner.as_ref().is_some_and(|owner| owner.terminated.load(Ordering::Acquire));
         callback(self.context as *mut c_void, canceled);
+        CALLBACK_QUEUE.with(|current| current.set(previous));
+        self.done();
+    }
+
+    fn done(self) {
+        if let Some(owner) = self.owner {
+            owner.task_done();
+        }
     }
 }
 
@@ -118,31 +163,29 @@ impl Port {
         port
     }
 
-    fn submit(&self, task: Task, terminated: &AtomicBool) -> bool {
+    fn submit(&self, task: Task, terminated: &AtomicBool) -> Result<(), Task> {
+        if terminated.load(Ordering::Acquire) {
+            return Err(task);
+        }
         match self.mode {
-            Mode::Immediate => {
-                if terminated.load(Ordering::Acquire) {
-                    return false;
-                }
-                task.run(false);
-                true
-            }
-            Mode::ThreadPool => {
-                if terminated.load(Ordering::Acquire) {
-                    return false;
-                }
-                POOL.submit(task);
-                true
-            }
+            Mode::Immediate => task.run(false),
+            Mode::ThreadPool => POOL.submit(task),
             Mode::Manual | Mode::Serialized => {
-                let mut tasks = lock(&self.tasks);
-                if terminated.load(Ordering::Acquire) {
-                    return false;
-                }
-                tasks.push_back(task);
-                drop(tasks);
+                lock(&self.tasks).push_back(task);
                 self.ready.notify_one();
-                true
+            }
+        }
+        Ok(())
+    }
+
+    /// Delivers the termination callback even though ordinary submissions are refused.
+    fn finish(&self, task: Task) {
+        match self.mode {
+            Mode::Immediate => task.run(false),
+            Mode::ThreadPool => POOL.submit(task),
+            Mode::Manual | Mode::Serialized => {
+                lock(&self.tasks).push_back(task);
+                self.ready.notify_one();
             }
         }
     }
@@ -214,12 +257,23 @@ impl Pool {
     }
 }
 
+#[derive(Default)]
+struct Termination {
+    started: bool,
+    outstanding: usize,
+    callback: Option<(usize, usize)>,
+    delivered: bool,
+    callback_finished: bool,
+}
+
 /// A queue handle is `Arc::into_raw` of this; duplicating and closing a
 /// handle add and drop a reference.
 pub struct Queue {
     ports: [Arc<Port>; 2],
     monitors: Mutex<Vec<(u64, usize, usize)>>,
     terminated: AtomicBool,
+    ending: Mutex<Termination>,
+    ended: Condvar,
 }
 
 impl Queue {
@@ -228,39 +282,108 @@ impl Queue {
             ports,
             monitors: Mutex::default(),
             terminated: AtomicBool::new(false),
+            ending: Mutex::default(),
+            ended: Condvar::new(),
         })
     }
 
-    fn submit(self: &Arc<Self>, port: u32, delay_ms: u32, task: Task) -> HRESULT {
+    fn submit(self: &Arc<Self>, port: u32, delay_ms: u32, mut task: Task) -> HRESULT {
         if port > COMPLETION {
             return E_INVALIDARG;
         }
-        if self.terminated.load(Ordering::Acquire) {
+        task.owner = Some(self.clone());
+        if !self.task_begin() {
             return E_ABORT;
         }
         if delay_ms == 0 {
-            if !self.deliver(port, task) {
-                return E_ABORT;
-            }
-        } else {
-            let queue = self.clone();
-            std::thread::spawn(move || {
-                // (It delivers: the title's monitor callbacks, and an immediate port's task.)
-                super::placement::title_thread();
-                std::thread::sleep(Duration::from_millis(delay_ms.into()));
-                if !queue.deliver(port, task) {
+            return match self.deliver(port, task) {
+                Ok(()) => S_OK,
+                Err(task) => {
                     task.run(true);
+                    E_ABORT
                 }
-            });
+            };
         }
+        let queue = self.clone();
+        std::thread::spawn(move || {
+            // (It delivers: the title's monitor callbacks, and an immediate port's task.)
+            super::placement::title_thread();
+            let ending = lock(&queue.ending);
+            let waited = queue
+                .ended
+                .wait_timeout_while(ending, Duration::from_millis(delay_ms.into()), |ending| !ending.started)
+                .unwrap_or_else(|e| e.into_inner());
+            drop(waited);
+            if let Err(task) = queue.deliver(port, task) {
+                task.run(true);
+            }
+        });
         S_OK
     }
 
-    /// Delivers `task` unless the queue was terminated; returns `false` if terminated.
-    fn deliver(self: &Arc<Self>, port: u32, task: Task) -> bool {
-        if !self.ports[port as usize].submit(task, &self.terminated) {
+    fn submit_async_completion(self: &Arc<Self>, mut task: Task) {
+        task.owner = Some(self.clone());
+        if !self.task_begin() {
+            // The task never began: run it canceled without touching the count.
+            task.owner = None;
+            task.run(true);
+            return;
+        }
+        if let Err(task) = self.deliver(COMPLETION, task) {
+            task.run(true);
+        }
+    }
+
+    fn task_begin(&self) -> bool {
+        let mut ending = lock(&self.ending);
+        if ending.started {
             return false;
         }
+        ending.outstanding += 1;
+        true
+    }
+
+    fn task_done(self: &Arc<Self>) {
+        let finished = {
+            let mut ending = lock(&self.ending);
+            if ending.outstanding == 0 {
+                tracing::error!("task queue: a task ended with none outstanding");
+                return;
+            }
+            ending.outstanding -= 1;
+            ending.started && ending.outstanding == 0
+        };
+        if finished {
+            self.deliver_termination();
+        }
+    }
+
+    fn deliver_termination(self: &Arc<Self>) {
+        let callback = {
+            let mut ending = lock(&self.ending);
+            if ending.delivered {
+                return;
+            }
+            ending.delivered = true;
+            ending.callback.take()
+        };
+        let Some((context, callback)) = callback else {
+            self.callback_done();
+            return;
+        };
+        // SAFETY: stored from a `TerminatedCallback` in `XTaskQueueTerminate`.
+        let callback: TerminatedCallback = unsafe { std::mem::transmute(callback) };
+        self.ports[COMPLETION as usize].finish(Task::termination(context as *mut c_void, callback, self));
+    }
+
+    fn callback_done(&self) {
+        lock(&self.ending).callback_finished = true;
+        self.ended.notify_all();
+    }
+
+    /// Delivers `task` unless the queue was terminated; returns the task to cancel-run if terminated.
+    fn deliver(self: &Arc<Self>, port: u32, task: Task) -> Result<(), Task> {
+        self.ports[port as usize].submit(task, &self.terminated)?;
         // Copied out: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
         for (_, context, callback) in monitors {
@@ -268,7 +391,7 @@ impl Queue {
             let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
             callback(context as *mut c_void, Arc::as_ptr(self), port);
         }
-        true
+        Ok(())
     }
 }
 
@@ -403,32 +526,72 @@ pub fn XTaskQueueSubmitDelayedCallback(
     }
 }
 
-/// Cancels what is still queued (callbacks see `canceled`), refuses new
-/// work, then calls `callback`.
+/// Refuses new work, leaves queued and delayed work to run canceled, then
+/// delivers `callback` on the completion side after every earlier task ends.
 pub fn XTaskQueueTerminate(
     handle: *const Queue,
-    _wait: bool,
+    wait: bool,
     context: *mut c_void,
     callback: Option<TerminatedCallback>,
 ) -> HRESULT {
     let Some(queue) = queue(handle) else {
         return E_INVALIDARG;
     };
-    queue.terminated.store(true, Ordering::Release);
+    {
+        let mut ending = lock(&queue.ending);
+        if ending.started {
+            return S_OK;
+        }
+        ending.started = true;
+        ending.callback = callback.map(|callback| (context as usize, callback as usize));
+        queue.terminated.store(true, Ordering::Release);
+    }
     for port in &queue.ports {
-        let pending: Vec<Task> = lock(&port.tasks).drain(..).collect();
-        // Dispatches waiting on this queue end: nothing more will come.
+        // Dispatchers waiting on this queue end: nothing more will come.
         // (Those of other queues on the port see theirs is open and wait
         // on.) After the lock above, so none misses both flag and wake.
         port.ready.notify_all();
-        for task in pending {
-            task.run(true);
+    }
+    queue.ended.notify_all();
+    if lock(&queue.ending).outstanding == 0 {
+        if !wait && queue.ports[COMPLETION as usize].mode == Mode::Immediate {
+            let queue = queue.clone();
+            std::thread::spawn(move || {
+                super::placement::title_thread();
+                queue.deliver_termination();
+            });
+        } else {
+            queue.deliver_termination();
         }
     }
-    if let Some(callback) = callback {
-        callback(context);
+    if !wait {
+        return S_OK;
     }
-    S_OK
+
+    let self_running = CALLBACK_QUEUE.with(|current| current.get()) == Arc::as_ptr(&queue) as usize;
+    let wait_callback = callback.is_some() && !self_running;
+    let target = usize::from(self_running);
+    let started = Instant::now();
+    let mut warned = false;
+    let mut ending = lock(&queue.ending);
+    loop {
+        if ending.outstanding <= target && (!wait_callback || ending.callback_finished) {
+            return S_OK;
+        }
+        let (next, timeout) = queue
+            .ended
+            .wait_timeout(ending, Duration::from_secs(5))
+            .unwrap_or_else(|e| e.into_inner());
+        ending = next;
+        if timeout.timed_out() && !warned {
+            tracing::warn!(
+                outstanding = ending.outstanding,
+                elapsed_ms = started.elapsed().as_millis(),
+                "task queue: termination is still waiting; a callback has not finished"
+            );
+            warned = true;
+        }
+    }
 }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -672,9 +835,10 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
     drop(done);
     if routine.is_some() {
         let task = Task::new(block.cast(), complete);
-        match queue(handle) {
-            Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
-            _ => task.run(true),
+        if let Some(queue) = queue(handle) {
+            queue.submit_async_completion(task);
+        } else {
+            task.run(true);
         }
     }
 }
@@ -1243,6 +1407,7 @@ mod tests {
             S_OK
         );
         assert_eq!(XTaskQueueTerminate(q, true, std::ptr::null_mut(), None), S_OK);
+        assert_eq!(state.load(Ordering::Acquire), 2, "wait=true must include the delayed sleeper");
 
         // Wait for the delayed thread to wake and see termination.
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
@@ -1252,5 +1417,176 @@ mod tests {
         assert_eq!(state.load(Ordering::Acquire), 2, "delayed callback must run with canceled=true");
         assert!(!XTaskQueueDispatch(q, WORK, 0), "terminated queue must not enqueue delayed task");
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn terminate_wait_includes_a_running_callback() {
+        struct Blocking {
+            started: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        extern "system" fn blocking(ctx: *mut c_void, _canceled: bool) {
+            // SAFETY: points to the `Blocking` kept by the test until the callback returns.
+            let state = unsafe { &*ctx.cast::<Blocking>() };
+            state.started.send(()).unwrap();
+            let _ = state.release.recv_timeout(Duration::from_secs(2));
+        }
+
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let state = Box::new(Blocking {
+            started: started_tx,
+            release: release_rx,
+        });
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(q, WORK, 0, (&*state as *const Blocking).cast_mut().cast(), Some(blocking)),
+            S_OK
+        );
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let (return_tx, return_rx) = std::sync::mpsc::channel();
+        let q_addr = q as usize;
+        let terminator = std::thread::spawn(move || {
+            return_tx.send(XTaskQueueTerminate(q_addr as *const Queue, true, std::ptr::null_mut(), None)).unwrap();
+        });
+        let early = return_rx.recv_timeout(Duration::from_millis(100)).ok();
+        let early_returned = early.is_some();
+        release_tx.send(()).unwrap();
+        let hr = match early {
+            Some(hr) => hr,
+            None => return_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        };
+        terminator.join().unwrap();
+        assert!(!early_returned, "wait=true returned while the running callback was blocked");
+        assert_eq!(hr, S_OK);
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn terminate_without_wait_delivers_manual_termination_callback_last() {
+        extern "system" fn work(ctx: *mut c_void, canceled: bool) {
+            // SAFETY: points to the event list kept by the test.
+            let events = unsafe { &*ctx.cast::<Mutex<Vec<&'static str>>>() };
+            lock(events).push(if canceled { "work canceled" } else { "work" });
+        }
+        extern "system" fn completion(ctx: *mut c_void, canceled: bool) {
+            // SAFETY: points to the event list kept by the test.
+            let events = unsafe { &*ctx.cast::<Mutex<Vec<&'static str>>>() };
+            lock(events).push(if canceled { "completion canceled" } else { "completion" });
+        }
+        extern "system" fn terminated(ctx: *mut c_void) {
+            // SAFETY: points to the event list kept by the test.
+            let events = unsafe { &*ctx.cast::<Mutex<Vec<&'static str>>>() };
+            lock(events).push("terminated");
+        }
+
+        let q = manual_queue();
+        let events = Mutex::new(Vec::new());
+        let at = (&events as *const Mutex<Vec<&'static str>>).cast_mut().cast();
+        assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 0, at, Some(work)), S_OK);
+        assert_eq!(XTaskQueueSubmitDelayedCallback(q, COMPLETION, 0, at, Some(completion)), S_OK);
+        let (return_tx, return_rx) = std::sync::mpsc::channel();
+        let (begin_tx, begin_rx) = std::sync::mpsc::channel();
+        let q_addr = q as usize;
+        let at_addr = at as usize;
+        let terminator = std::thread::spawn(move || {
+            begin_tx.send(()).unwrap();
+            return_tx.send(XTaskQueueTerminate(q_addr as *const Queue, true, at_addr as *mut c_void, Some(terminated))).unwrap();
+        });
+        begin_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(lock(&events).is_empty(), "termination must not run callbacks inline");
+        assert!(XTaskQueueDispatch(q, WORK, 0));
+        assert!(XTaskQueueDispatch(q, COMPLETION, 0));
+        let before_final = return_rx.recv_timeout(Duration::from_secs(1)).ok();
+        assert!(XTaskQueueDispatch(q, COMPLETION, 0));
+        let hr = match before_final {
+            Some(hr) => hr,
+            None => return_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        };
+        terminator.join().unwrap();
+        assert!(before_final.is_none(), "wait=true returned before the manual termination callback");
+        assert_eq!(hr, S_OK);
+        assert_eq!(&*lock(&events), &["work canceled", "completion canceled", "terminated"]);
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn termination_wakes_delayed_callback_without_waiting_for_delay() {
+        extern "system" fn cb(ctx: *mut c_void, canceled: bool) {
+            // SAFETY: points to an `AtomicUsize` kept alive until the test finishes.
+            let state = unsafe { &*ctx.cast::<AtomicUsize>() };
+            state.store(if canceled { 2 } else { 1 }, Ordering::Release);
+        }
+
+        let q = manual_queue();
+        let state = Box::new(AtomicUsize::new(0));
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(q, WORK, 10_000, (&*state as *const AtomicUsize).cast_mut().cast(), Some(cb)),
+            S_OK
+        );
+        let (return_tx, return_rx) = std::sync::mpsc::channel();
+        let q_addr = q as usize;
+        let terminator = std::thread::spawn(move || {
+            return_tx.send(XTaskQueueTerminate(q_addr as *const Queue, true, std::ptr::null_mut(), None)).unwrap();
+        });
+        let early = return_rx.recv_timeout(Duration::from_secs(1)).ok();
+        if early.is_none() {
+            XTaskQueueCloseHandle(q);
+        }
+        assert!(early.is_some(), "wait=true slept on the delayed callback's timer");
+        terminator.join().unwrap();
+        assert_eq!(state.load(Ordering::Acquire), 2);
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn async_completion_after_termination_runs_once_canceled() {
+        static CALLED: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn provider(_: u32, _: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+        extern "system" fn completed(_: *mut AsyncBlock) {
+            CALLED.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let q = manual_queue();
+        CALLED.store(0, Ordering::Release);
+        let mut block = Box::new(AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: Some(completed),
+            internal: [0; 4],
+        });
+        assert_eq!(XAsyncBegin(&mut *block, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), Some(provider)), S_OK);
+        assert_eq!(XTaskQueueTerminate(q, false, std::ptr::null_mut(), None), S_OK);
+        XAsyncComplete(&mut *block, S_OK, 0);
+        assert_eq!(CALLED.load(Ordering::Acquire), 1, "the async completion did not run after termination");
+        XAsyncComplete(&mut *block, S_OK, 0);
+        assert_eq!(CALLED.load(Ordering::Acquire), 1, "the async completion ran more than once");
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn terminate_without_wait_immediate_callback_is_async() {
+        extern "system" fn terminated(ctx: *mut c_void) {
+            // SAFETY: points to the sender kept by the test until the callback arrives.
+            let tx = unsafe { &*ctx.cast::<std::sync::mpsc::Sender<()>>() };
+            tx.send(()).unwrap();
+        }
+
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(3, 3, &mut q), S_OK);
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert_eq!(
+            XTaskQueueTerminate(q, false, (&tx as *const std::sync::mpsc::Sender<()>).cast_mut().cast(), Some(terminated)),
+            S_OK
+        );
+        let inline = rx.try_recv().is_ok();
+        if !inline {
+            rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        }
+        XTaskQueueCloseHandle(q);
+        assert!(!inline, "wait=false ran the Immediate completion callback inline");
     }
 }
