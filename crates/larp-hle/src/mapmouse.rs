@@ -36,7 +36,8 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
-use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 /// What the map's clicks press on the pad in one poll (`gameinput::mouse` turns it into pad bits).
@@ -173,7 +174,6 @@ pub(crate) fn wheel_only() -> bool {
 }
 static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_WHEEL_INVERT", "1"));
 static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_DRAG_INVERT", "1"));
-static STRETCH: LazyLock<bool> = LazyLock::new(|| var_is("LARP_STRETCH", "1"));
 static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
     std::env::var("LARP_MAP_DRAG_SENS")
         .ok()
@@ -205,7 +205,7 @@ static LOGGED_ZOOM: AtomicBool = AtomicBool::new(false);
 /// raycast drag and wheel zoom pivot).
 static CURSOR_NX: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static CURSOR_NY: AtomicU32 = AtomicU32::new(0x3f00_0000);
-/// The Windows cursor mapped to the centered 16:9 UI stage (used by
+/// The Windows cursor mapped to the title's interface (used by
 /// `MAP_SET_CURSOR_NORM`, where the title draws its map cursor).
 static CURSOR_UI_NX: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static CURSOR_UI_NY: AtomicU32 = AtomicU32::new(0x3f00_0000);
@@ -233,20 +233,8 @@ fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
-/// Convert the centered authored stage into the map camera's output pixels.
-fn map_stage_to_output(point: [f32; 2], stage: (u32, u32), output: (u32, u32)) -> [f32; 2] {
-    let (sw, sh) = (stage.0 as f32, stage.1 as f32);
-    let scale = sw.min(sh * 16.0 / 9.0) / 3840.0;
-    let ox = ((sw - sh * 16.0 / 9.0) * 0.5).max(0.0);
-    let oy = ((sh - sw * 9.0 / 16.0) * 0.5).max(0.0);
-    [
-        (point[0] * scale + ox) * output.0 as f32 / sw,
-        (point[1] * scale + oy) * output.1 as f32 / sh,
-    ]
-}
-
-/// The inverse of the first step of [`map_stage_to_output`]: a stage point in
-/// the centered authored stage.
+/// A stage point in the UI's authored 3840x2160 canvas, which is centred in a
+/// wider stage.
 fn map_stage_to_canvas(point: [f32; 2], stage: (u32, u32)) -> [f32; 2] {
     let (sw, sh) = (stage.0 as f32, stage.1 as f32);
     let scale = sw.min(sh * 16.0 / 9.0) / 3840.0;
@@ -315,19 +303,6 @@ unsafe fn install_virtual_hud_reticle(base: usize) {
     }
 }
 
-unsafe extern "C" fn map_hover_coordinates(regs: *mut Regs) {
-    // The title passes a temporary stack copy in r8, leaving the cursor's
-    // stored coordinates and its drawing unchanged.
-    let at = unsafe { (*regs).r8 };
-    let Some(&output) = larp_core::NATIVE_OUTPUT.get() else { return };
-    let Some(stage) = larp_gpu::hud_layout::active_virtual_size()
-        .or_else(|| crate::modules::d3d12x::selected_virtual_size(output)) else { return };
-    if !ptr_ok(at) { return; }
-    let point = at as *mut f32;
-    let converted = map_stage_to_output(unsafe { [point.read(), point.add(1).read()] }, stage, output);
-    unsafe { point.write(converted[0]); point.add(1).write(converted[1]); }
-}
-
 fn image_size(base: usize) -> usize {
     // SAFETY: a mapped image keeps its headers.
     unsafe {
@@ -370,40 +345,36 @@ fn cursor_ui_norm() -> [f32; 2] {
     ]
 }
 
-/// Computes `(camera_norm, ui_cursor_norm)` from client pixels `(x, y)` in a
-/// `w x h` client rect.
-///
-/// The title renders its map UI cursor inside the centered 16:9 area even on
-/// native ultrawide outputs (21:9, 32:9), while `MapCam` spans the full native
-/// output. When a 16:9 buffer is presented with aspect-preserving bars
-/// (`!native_output && !stretch`), both live inside that centered 16:9 rect;
-/// with `LARP_STRETCH=1` on a non-native buffer, both span the full client rect.
-fn client_norms_in_rect(
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    stretch: bool,
-    native_output: bool,
-) -> Option<([f32; 2], [f32; 2])> {
-    if w <= 0 || h <= 0 {
-        return None;
+/// `[left, top, width, height]` shares of the window's client area.
+type Area = [f32; 4];
+
+/// Where the map's camera and its interface show in a window of this client
+/// size. With a native output (and the title's interface `stage`) the camera
+/// spans the picture and the interface its stage: the centred 16:9, or all of
+/// it with the HUD on screen edges. Otherwise both are the 16:9 picture.
+fn map_areas(client: [u32; 2], native: Option<((u32, u32), (u32, u32))>) -> (Area, Area) {
+    match native {
+        Some((output, stage)) => (
+            larp_gpu::planes::picture_area(client, output),
+            larp_gpu::planes::interface_area(client, output, stage),
+        ),
+        None => {
+            let area = larp_gpu::planes::picture_area(client, (3840, 2160));
+            (area, area)
+        }
     }
-    let (wf, hf) = (w as f32, h as f32);
-    let full = [(x as f32 / wf).clamp(0.0, 1.0), (y as f32 / hf).clamp(0.0, 1.0)];
-    if stretch && !native_output {
-        return Some((full, full));
-    }
-    let ui_w = wf.min(hf * 16.0 / 9.0);
-    let ui_h = hf.min(wf * 9.0 / 16.0);
-    let ox = (wf - ui_w) * 0.5;
-    let oy = (hf - ui_h) * 0.5;
-    let ui = [
-        ((x as f32 - ox) / ui_w).clamp(0.0, 1.0),
-        ((y as f32 - oy) / ui_h).clamp(0.0, 1.0),
-    ];
-    let cam = if native_output { full } else { ui };
-    Some((cam, ui))
+}
+
+/// A client pixel as a share of `area`; outside 0..1 beside it.
+fn area_norm(x: i32, y: i32, client: [u32; 2], area: Area) -> [f32; 2] {
+    [
+        (x as f32 / client[0] as f32 - area[0]) / area[2],
+        (y as f32 / client[1] as f32 - area[1]) / area[3],
+    ]
+}
+
+fn unit(norm: [f32; 2]) -> [f32; 2] {
+    norm.map(|v| v.clamp(0.0, 1.0))
 }
 
 // ---------------------------------------------------------------------------
@@ -951,14 +922,50 @@ impl Ui {
     }
 }
 
-fn client_norms(hwnd: HWND, x: i32, y: i32) -> Option<([f32; 2], [f32; 2])> {
+/// The client size and [`map_areas`] of the window as it is.
+fn window_areas(hwnd: HWND) -> Option<([u32; 2], Area, Area)> {
     let mut rect = RECT::default();
     // SAFETY: a plain query on a live window.
     if unsafe { wm::GetClientRect(hwnd, &mut rect) } == 0 {
         return None;
     }
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    client_norms_in_rect(x, y, w, h, *STRETCH, larp_core::NATIVE_OUTPUT.get().is_some())
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let client = [w as u32, h as u32];
+    let native = larp_core::NATIVE_OUTPUT.get().map(|&output| {
+        let virtual_stage = larp_gpu::hud_layout::virtual_hud()
+            .then(|| {
+                larp_gpu::hud_layout::active_virtual_size()
+                    .or_else(|| larp_gpu::hud_layout::selected_virtual_size(output))
+            })
+            .flatten();
+        (output, virtual_stage.unwrap_or((3840, 2160)))
+    });
+    let (camera, ui) = map_areas(client, native);
+    Some((client, camera, ui))
+}
+
+/// `(camera_norm, ui_cursor_norm)` of a client pixel.
+fn client_norms(hwnd: HWND, x: i32, y: i32) -> Option<([f32; 2], [f32; 2])> {
+    let (client, camera, ui) = window_areas(hwnd)?;
+    Some((unit(area_norm(x, y, client, camera)), unit(area_norm(x, y, client, ui))))
+}
+
+/// Whether the Windows pointer is over the map's interface, where the map's
+/// own cursor ring follows it and stands for it. Beside it the ring waits at
+/// the edge, and the pointer is still wanted.
+pub(crate) fn pointer_on_map(hwnd: HWND) -> bool {
+    let mut at = POINT { x: 0, y: 0 };
+    // SAFETY: plain queries on a live window.
+    if unsafe { wm::GetCursorPos(&mut at) == 0 || ScreenToClient(hwnd, &mut at) == 0 } {
+        return false;
+    }
+    window_areas(hwnd).is_some_and(|(client, _, ui)| {
+        let norm = area_norm(at.x, at.y, client, ui);
+        unit(norm) == norm
+    })
 }
 
 fn queue_drag(dx: i32, dy: i32, prev_norm: [f32; 2], cur_norm: [f32; 2]) {
@@ -1204,14 +1211,6 @@ pub unsafe fn install(base: usize) {
         tracing::info!("mouse and keyboard: not build 1.0.2.1's map: no mouse on the map");
         return;
     }
-    if larp_gpu::hud_layout::virtual_hud() && larp_core::NATIVE_OUTPUT.get().is_some() {
-        // SAFETY: this is a checked call site in the mapped image, before title threads start.
-        if let Err(e) = unsafe { callhook::redirect_call(base + 0x0232_3009, base + 0x0232_4d50, map_hover_coordinates) } {
-            tracing::warn!(error = %e, "virtual HUD: map hover coordinate hook not placed");
-        } else {
-            tracing::info!("virtual HUD: map hover coordinate hook installed");
-        }
-    }
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the prologue.
     if let Err(e) = unsafe { callhook::hook_entry(base + MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE, map_update_entered) } {
@@ -1331,16 +1330,6 @@ mod tests {
     }
 
     #[test]
-    fn virtual_hud_map_hover_uses_output_coordinates() {
-        assert_eq!(map_stage_to_output([1920.0, 1080.0], (5160, 2160), (3440, 1440)), [1720.0, 720.0]);
-        assert_eq!(map_stage_to_output([0.0, 0.0], (5160, 2160), (3440, 1440)), [440.0, 0.0]);
-        assert_eq!(map_stage_to_output([3840.0, 2160.0], (5160, 2160), (3440, 1440)), [3000.0, 1440.0]);
-        assert_eq!(map_stage_to_output([1920.0, 1080.0], (7680, 2160), (5120, 1440)), [2560.0, 720.0]);
-        assert_eq!(map_stage_to_output([0.0, 0.0], (7680, 2160), (5120, 1440)), [1280.0, 0.0]);
-        assert_eq!(map_stage_to_output([3840.0, 2160.0], (7680, 2160), (5120, 1440)), [3840.0, 1440.0]);
-    }
-
-    #[test]
     fn virtual_hud_map_reticle_uses_canvas_coordinates() {
         // 3440x1440, screen edges: the stage's centre is the canvas's (2580 -> 1920).
         assert_eq!(map_stage_to_canvas([2580.0, 1080.0], (5160, 2160)), [1920.0, 1080.0]);
@@ -1348,49 +1337,60 @@ mod tests {
         assert_eq!(map_stage_to_canvas([3840.0, 1080.0], (7680, 2160)), [1920.0, 1080.0]);
         // A 16:9 stage is the canvas.
         assert_eq!(map_stage_to_canvas([1920.0, 1080.0], (3840, 2160)), [1920.0, 1080.0]);
-        // The way back to the stage is `map_stage_to_output`'s first step.
-        let output = map_stage_to_output(map_stage_to_canvas([2580.0, 1080.0], (5160, 2160)), (5160, 2160), (3440, 1440));
-        assert_eq!(output, [1720.0, 720.0]);
+    }
+
+    /// Where the ring shows for a pointer at client pixel `(x, y)`: the
+    /// cursor is norm * stage, and the ring is drawn there, in the interface.
+    fn ring(x: i32, y: i32, output: (u32, u32), stage: (u32, u32)) -> [f32; 2] {
+        let client = [output.0, output.1];
+        let (_, ui) = map_areas(client, Some((output, stage)));
+        let cursor = unit(area_norm(x, y, client, ui));
+        let cursor = [cursor[0] * stage.0 as f32, cursor[1] * stage.1 as f32];
+        let canvas = map_stage_to_canvas(cursor, stage);
+        let in_stage = [
+            canvas[0] + (stage.0 as f32 - 3840.0) * 0.5,
+            canvas[1] + (stage.1 as f32 - 2160.0) * 0.5,
+        ];
+        [
+            (ui[0] + in_stage[0] / stage.0 as f32 * ui[2]) * output.0 as f32,
+            (ui[1] + in_stage[1] / stage.1 as f32 * ui[3]) * output.1 as f32,
+        ]
     }
 
     #[test]
-    fn client_norms_align_ui_cursor_to_centered_16_9_on_ultrawide() {
-        // 16:9 display: camera and UI norms match full client area.
-        assert_eq!(client_norms_in_rect(0, 0, 2560, 1440, false, false), Some(([0.0, 0.0], [0.0, 0.0])));
-        assert_eq!(client_norms_in_rect(1280, 720, 2560, 1440, false, false), Some(([0.5, 0.5], [0.5, 0.5])));
-        assert_eq!(client_norms_in_rect(2560, 1440, 2560, 1440, false, false), Some(([1.0, 1.0], [1.0, 1.0])));
+    fn the_ring_is_under_the_pointer() {
+        for (output, stage, points) in [
+            // Centred: anywhere over the middle 16:9.
+            ((5120, 1440), (3840, 2160), [(1280, 0), (1920, 360), (3840, 1440)]),
+            ((3440, 1440), (3840, 2160), [(440, 0), (1000, 900), (3000, 1440)]),
+            // Screen edges: anywhere at all.
+            ((5120, 1440), (7680, 2160), [(0, 0), (1280, 990), (5120, 1440)]),
+            ((3440, 1440), (5160, 2160), [(0, 0), (440, 720), (3440, 1440)]),
+            // 16:10: between the bars above and below.
+            ((1920, 1200), (3840, 2160), [(0, 60), (960, 600), (1920, 1140)]),
+        ] {
+            for (x, y) in points {
+                let at = ring(x, y, output, stage);
+                assert!(
+                    (at[0] - x as f32).abs() < 0.5 && (at[1] - y as f32).abs() < 0.5,
+                    "{output:?} {stage:?}: pointer ({x}, {y}), ring {at:?}"
+                );
+            }
+        }
+        // Centred, beside the map: the ring waits at its edge.
+        assert!((ring(0, 720, (5120, 1440), (3840, 2160))[0] - 1280.0).abs() < 0.5);
+        assert!((ring(5120, 720, (5120, 1440), (3840, 2160))[0] - 3840.0).abs() < 0.5);
+    }
 
-        // Native 21:9 (3440x1440): UI cursor lives in centered 16:9 [440..3000],
-        // while camera (drag/zoom) spans the full 3440x1440 output.
-        let (cam_l, ui_l) = client_norms_in_rect(440, 0, 3440, 1440, false, true).unwrap();
-        assert!((cam_l[0] - 440.0 / 3440.0).abs() < 1e-6 && cam_l[1] == 0.0);
-        assert_eq!(ui_l, [0.0, 0.0]);
-        assert_eq!(client_norms_in_rect(1720, 720, 3440, 1440, false, true), Some(([0.5, 0.5], [0.5, 0.5])));
-        let (cam_r, ui_r) = client_norms_in_rect(3000, 1440, 3440, 1440, false, true).unwrap();
-        assert!((cam_r[0] - 3000.0 / 3440.0).abs() < 1e-6 && cam_r[1] == 1.0);
-        assert_eq!(ui_r, [1.0, 1.0]);
-        assert_eq!(client_norms_in_rect(0, 720, 3440, 1440, false, true), Some(([0.0, 0.5], [0.0, 0.5])));
-        assert_eq!(client_norms_in_rect(3440, 720, 3440, 1440, false, true), Some(([1.0, 0.5], [1.0, 0.5])));
-
-        // Native 32:9 (5120x1440): centered 16:9 UI sits at [1280..3840].
-        assert_eq!(client_norms_in_rect(1280, 0, 5120, 1440, false, true), Some(([0.25, 0.0], [0.0, 0.0])));
-        assert_eq!(client_norms_in_rect(2560, 720, 5120, 1440, false, true), Some(([0.5, 0.5], [0.5, 0.5])));
-        assert_eq!(client_norms_in_rect(3840, 1440, 5120, 1440, false, true), Some(([0.75, 1.0], [1.0, 1.0])));
-
-        // Non-native 16:9 pillarboxed on 21:9 (no stretch): both camera and UI use [440..3000].
-        assert_eq!(client_norms_in_rect(440, 720, 3440, 1440, false, false), Some(([0.0, 0.5], [0.0, 0.5])));
-        assert_eq!(client_norms_in_rect(3000, 720, 3440, 1440, false, false), Some(([1.0, 0.5], [1.0, 0.5])));
-
-        // Non-native 16:9 letterboxed on 16:10 (1920x1200, no stretch): centered 16:9 sits at y in [60..1140].
-        assert_eq!(client_norms_in_rect(960, 60, 1920, 1200, false, false), Some(([0.5, 0.0], [0.5, 0.0])));
-        assert_eq!(client_norms_in_rect(960, 1140, 1920, 1200, false, false), Some(([0.5, 1.0], [0.5, 1.0])));
-
-        // Non-native 16:9 stretched across 21:9 (LARP_STRETCH=1): both use full client rect.
-        let (cam_s, ui_s) = client_norms_in_rect(440, 720, 3440, 1440, true, false).unwrap();
-        assert!((cam_s[0] - 440.0 / 3440.0).abs() < 1e-6 && cam_s == ui_s);
-
-        // Degenerate rect returns None.
-        assert_eq!(client_norms_in_rect(10, 10, 0, 1440, false, true), None);
+    #[test]
+    fn the_camera_spans_the_picture_and_the_interface_its_stage() {
+        let (camera, ui) = map_areas([5120, 1440], Some(((5120, 1440), (3840, 2160))));
+        assert_eq!(area_norm(1280, 720, [5120, 1440], camera), [0.25, 0.5]);
+        assert_eq!(area_norm(1280, 720, [5120, 1440], ui), [0.0, 0.5]);
+        // No native output: both are the 16:9 picture in the window.
+        let (camera, ui) = map_areas([3440, 1440], None);
+        assert_eq!(camera, ui);
+        assert!((area_norm(440, 720, [3440, 1440], ui)[0]).abs() < 1e-5);
     }
 
     #[test]
