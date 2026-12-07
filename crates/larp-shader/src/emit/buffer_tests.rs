@@ -824,36 +824,42 @@ mod gpu {
     /// 0.5 with an f32 instruction first. No device is needed for this check.
     #[test]
     fn rpi_lowering_compares_the_exact_fraction() {
-        let shader = build_valu_cs(&[vop1(0x00C, 0, vgpr(1))]);
-        assert!(dxil_predicates(&shader.dxil).contains(&3), "no ordered fraction comparison");
+        for wave64 in [false, true] {
+            let shader = build_cs_with(&[vop1(0x00C, 0, vgpr(1))], false, [1, 1, 1], wave64, false);
+            assert!(dxil_predicates(&shader.dxil).contains(&3), "no ordered fraction comparison (wave64={wave64})");
+        }
     }
 
     /// FLR and RPI test the original operand's sign for their NaN result.
     #[test]
     fn flr_rpi_lowering_reads_the_original_sign_for_nan() {
-        for op in [0x00C, 0x00D] {
-            let shader = build_valu_cs(&[vop1(op, 0, vgpr(1))]);
-            assert!(dxil_predicates(&shader.dxil).contains(&40), "op {op:#x} has no sign comparison");
+        for wave64 in [false, true] {
+            for op in [0x00C, 0x00D] {
+                let shader = build_cs_with(&[vop1(op, 0, vgpr(1))], false, [1, 1, 1], wave64, false);
+                assert!(dxil_predicates(&shader.dxil).contains(&40), "op {op:#x} has no sign comparison (wave64={wave64})");
+            }
         }
     }
 
     /// RPI rounds the exact `x + 0.5`, without first rounding that sum to f32.
     #[test]
     fn rpi_conversion_rounds_the_exact_sum() {
-        let shader = build_valu_cs(&[vop1(0x00C, 0, vgpr(1))]);
         let inputs = [0x3EFF_FFFF, 0x4B00_0001, 0x4B7F_FFFF, 0xBF00_0000, 0xBFC0_0000, 0x4020_0000];
         let cases = inputs.map(|a| [a, 0, 0, 0]);
-        run_cases(&shader, &cases, |backend, [a, ..], got| {
-            let want = match a {
-                0x3EFF_FFFF | 0xBF00_0000 => 0,
-                0x4B00_0001 => 0x0080_0001,
-                0x4B7F_FFFF => 0x00FF_FFFF,
-                0xBFC0_0000 => 0xFFFF_FFFF,
-                0x4020_0000 => 3,
-                _ => unreachable!(),
-            };
-            assert_eq!(got, want, "{backend}: rpi of {a:#010x} = {got:#010x}, want {want:#010x}");
-        });
+        for wave64 in [false, true] {
+            let shader = build_cs_with(&[vop1(0x00C, 0, vgpr(1))], false, [1, 1, 1], wave64, false);
+            run_cases(&shader, &cases, |backend, [a, ..], got| {
+                let want = match a {
+                    0x3EFF_FFFF | 0xBF00_0000 => 0,
+                    0x4B00_0001 => 0x0080_0001,
+                    0x4B7F_FFFF => 0x00FF_FFFF,
+                    0xBFC0_0000 => 0xFFFF_FFFF,
+                    0x4020_0000 => 3,
+                    _ => unreachable!(),
+                };
+                assert_eq!(got, want, "{backend}: rpi of {a:#010x} = {got:#010x}, want {want:#010x} (wave64={wave64})");
+            });
+        }
     }
 
     /// FLR and RPI saturate NaNs and out-of-range inputs by their sign;
@@ -868,17 +874,19 @@ mod gpu {
             [0x4F00_0000, 0, 0, 0],
             [0xCF00_0001, 0, 0, 0],
         ];
-        for op in [0x00C, 0x00D] {
-            let shader = build_valu_cs(&[vop1(op, 0, vgpr(1))]);
-            run_cases(&shader, &cases, |backend, [a, ..], got| {
-                let want = if a >> 31 == 0 { 0x7FFF_FFFF } else { 0x8000_0000 };
-                assert_eq!(got, want, "{backend}: op {op:#x} of {a:#010x} = {got:#010x}, want {want:#010x}");
+        for wave64 in [false, true] {
+            for op in [0x00C, 0x00D] {
+                let shader = build_cs_with(&[vop1(op, 0, vgpr(1))], false, [1, 1, 1], wave64, false);
+                run_cases(&shader, &cases, |backend, [a, ..], got| {
+                    let want = if a >> 31 == 0 { 0x7FFF_FFFF } else { 0x8000_0000 };
+                    assert_eq!(got, want, "{backend}: op {op:#x} of {a:#010x} = {got:#010x}, want {want:#010x} (wave64={wave64})");
+                });
+            }
+            let shader = build_cs_with(&[vop1(0x008, 0, vgpr(1))], false, [1, 1, 1], wave64, false);
+            run_cases(&shader, &cases[..2], |backend, [a, ..], got| {
+                assert_eq!(got, 0, "{backend}: plain cvt of {a:#010x} = {got:#010x}, want 0 (wave64={wave64})");
             });
         }
-        let shader = build_valu_cs(&[vop1(0x008, 0, vgpr(1))]);
-        run_cases(&shader, &cases[..2], |backend, [a, ..], got| {
-            assert_eq!(got, 0, "{backend}: plain cvt of {a:#010x} = {got:#010x}, want 0");
-        });
     }
 
     /// d16 data through a typed view the program picks from the view heap,
