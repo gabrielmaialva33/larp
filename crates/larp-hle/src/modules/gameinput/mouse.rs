@@ -3551,10 +3551,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 }
 
 #[cfg(test)]
+pub(crate) static INPUT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     #[cfg(windows)]
@@ -3919,7 +3920,7 @@ mod tests {
 
     #[test]
     fn discard_motion_clears_armed_aiming_so_look_sensitivity_stays_at_the_base() {
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         ARMED_AIMING.store(true, Ordering::Relaxed);
@@ -4767,7 +4768,7 @@ mod tests {
     fn syskeydown_f10_releases_mouse_capture_without_releasing_on_other_syskeys() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -4828,7 +4829,7 @@ mod tests {
     fn presenter_hwnd_captures_retargets_raw_input_and_handles_f10_focus_and_teardown() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -5073,7 +5074,7 @@ mod tests {
         use std::sync::mpsc::sync_channel;
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -5249,7 +5250,7 @@ mod tests {
     fn raw_input_hwnd_serializes_concurrent_registrations_and_teardowns() {
         use std::sync::Barrier;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -5355,7 +5356,7 @@ mod tests {
     fn failed_raw_input_retarget_preserves_prior_capture_and_wm_input_ignores_non_owner() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -5429,7 +5430,7 @@ mod tests {
     fn disabled_mnk_releases_capture_only_for_owning_hwnd() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
